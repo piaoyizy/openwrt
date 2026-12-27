@@ -3,13 +3,83 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  DAEUNIVERSE_REV: 07a22b633c628d0d561720c45aade53acd7abae8
 jobs:
+  cores:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        core: [honk, dae]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: QiuSimons/luci-app-daeuniverse
+          ref: ${{ env.DAEUNIVERSE_REV }}
+          persist-credentials: false
+      - name: Install eBPF tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm libbpf-dev cmake libclang-dev zstd file
+      - uses: actions/setup-go@v6
+        if: matrix.core == 'dae'
+        with:
+          go-version: stable
+          cache: false
+      - name: Read upstream tool versions and verify bpf-linker
+        if: matrix.core == 'honk'
+        id: tools
+        run: |
+          ./honk/honk_toolchain.sh > "$RUNNER_TEMP/honk.env"
+          . "$RUNNER_TEMP/honk.env"
+          echo "zig=$ZIG_VERSION" >> "$GITHUB_OUTPUT"
+          curl -fsSL --retry 3 -o /tmp/bpf-linker.tar.zst \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "$BPF_LINKER_SHA256  /tmp/bpf-linker.tar.zst" | sha256sum -c -
+          sudo tar --zstd -xf /tmp/bpf-linker.tar.zst -C /usr/local/bin
+          bpf-linker --version
+      - uses: mlugg/setup-zig@v2
+        if: matrix.core == 'honk'
+        with:
+          version: ${{ steps.tools.outputs.zig }}
+      - name: Prebuild x86_64 core and validation stamp
+        env:
+          CORE: ${{ matrix.core }}
+          GOTOOLCHAIN: auto
+        run: |
+          "./$CORE/build_${CORE}_core.sh" x86_64
+          test -s "$CORE"/files/*.bin
+          test -s "$CORE"/files/*.bin.stamp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-${{ matrix.core }}
+          path: |
+            ${{ matrix.core }}/files/*.bin
+            ${{ matrix.core }}/files/*.bin.stamp
+          if-no-files-found: error
+          retention-days: 1
   build:
+    needs: cores
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: QiuSimons/luci-app-daeuniverse
+          ref: ${{ env.DAEUNIVERSE_REV }}
+          path: dae-source
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-honk
+          path: dae-source/honk/files
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-dae
+          path: dae-source/dae/files
       - name: Prepare runner
         run: |
           bash immortalwrt/free_disk_space.sh
@@ -26,8 +96,7 @@ jobs:
           ./scripts/feeds install -a
           cp ../immortalwrt/x86-25.12.config .config
           if [ -d ../immortalwrt/files ]; then mkdir -p files; cp -a ../immortalwrt/files/. files/; fi
-          bash -e ../immortalwrt/diy-part2.sh
-          grep -F "10.10.10.6" package/base-files/files/bin/config_generate || echo "::warning::Check default LAN IP"
+          bash ../immortalwrt/diy-part2-x86-25.12.sh
       - name: Validate target and required options
         working-directory: openwrt
         run: |
@@ -38,9 +107,12 @@ jobs:
               echo "::error::Missing after defconfig $opt"
               failed=1
             fi
-          done < <(grep -E '^CONFIG_.*=y$' ../immortalwrt/x86-25.12.config | sed '/^CONFIG_PACKAGE_luci-i18n-base-zh-cn=y$/q')
+          done < <(grep -E '^CONFIG_.*=y$' ../immortalwrt/x86-25.12.config | sed '/^CONFIG_PACKAGE_dnsmasq-full=y$/q')
           for pkg in openclash passwall nikki momo; do
-            grep -Fxq "CONFIG_PACKAGE_luci-app-$pkg=y" .config || echo "::warning::Missing luci-app-$pkg"
+            if ! grep -Fxq "CONFIG_PACKAGE_luci-app-$pkg=y" .config; then
+              echo "::error::Missing luci-app-$pkg"
+              failed=1
+            fi
           done
           test "$failed" = 0
           make download -j8
@@ -54,7 +126,22 @@ jobs:
             grep -Fx "CONFIG_$opt=y" "$kernel_config"
           done
           cd bin/targets/x86/64
-          ls *combined*.img* *rootfs.tar.gz
+          ls *combined*.img*
+          shopt -s nullglob
+          rootfs=( *generic-rootfs.tar.gz )
+          if (( ${#rootfs[@]} == 0 )); then rootfs=( *rootfs.tar.gz ); fi
+          shopt -u nullglob
+          test "${#rootfs[@]}" -eq 1
+          test -f "${rootfs[0]}"
+          tar -tzf "${rootfs[0]}" | sed 's@^\./@@' > "$RUNNER_TEMP/rootfs.list"
+          for item in usr/bin/dae usr/bin/honk-core etc/init.d/daeuniverse etc/init.d/openclash etc/daeuniverse/doona/index.html; do
+            grep -Fx "$item" "$RUNNER_TEMP/rootfs.list"
+          done
+          grep -E '/daeuniverse\.zh-cn\.lmo$' "$RUNNER_TEMP/rootfs.list"
+          tar -xOzf "${rootfs[0]}" --wildcards '*etc/config/daeuniverse' | grep -E "^[[:space:]]*option enabled '0'$"
+          for pkg in dae honk luci-app-daeuniverse luci-i18n-daeuniverse-zh-cn luci-app-openclash; do
+            grep -E "^$pkg[[:space:]]" *.manifest
+          done
           cp "$GITHUB_WORKSPACE/openwrt/$kernel_config" kernel.config
       - uses: actions/upload-artifact@v4
         if: always()
