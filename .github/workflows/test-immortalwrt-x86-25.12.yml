@@ -1,0 +1,68 @@
+name: ImmortalWrt 25.12 x86-64 test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare runner
+        run: |
+          bash immortalwrt/free_disk_space.sh
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3 python3-setuptools python3-pyelftools rsync swig unzip zlib1g-dev file wget curl libelf-dev dwarves libbpf-dev qemu-utils zstd liblzma-dev libzstd-dev libtool pkg-config cmake ninja-build ccache help2man time quilt subversion
+      - name: Fetch 25.12 and its own feeds
+        run: |
+          git clone --depth 1 --branch openwrt-25.12 https://github.com/immortalwrt/immortalwrt.git openwrt
+          cd openwrt
+          git rev-parse HEAD
+          grep -Fx 'KERNEL_PATCHVER:=6.12' target/linux/x86/Makefile
+          bash ../immortalwrt/diy-part1.sh
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          cp ../immortalwrt/x86-25.12.config .config
+          if [ -d ../immortalwrt/files ]; then mkdir -p files; cp -a ../immortalwrt/files/. files/; fi
+          bash -e ../immortalwrt/diy-part2.sh
+          grep -F "10.10.10.6" package/base-files/files/bin/config_generate || echo "::warning::Check default LAN IP"
+      - name: Validate target and required options
+        working-directory: openwrt
+        run: |
+          make defconfig
+          failed=0
+          while read -r opt; do
+            if ! grep -Fxq "$opt" .config; then
+              echo "::error::Missing after defconfig $opt"
+              failed=1
+            fi
+          done < <(grep -E '^CONFIG_.*=y$' ../immortalwrt/x86-25.12.config | sed '/^CONFIG_PACKAGE_luci-i18n-base-zh-cn=y$/q')
+          for pkg in openclash passwall nikki momo; do
+            grep -Fxq "CONFIG_PACKAGE_luci-app-$pkg=y" .config || echo "::warning::Missing luci-app-$pkg"
+          done
+          test "$failed" = 0
+          make download -j8
+      - name: Build and check kernel
+        working-directory: openwrt
+        run: |
+          make -j"$(nproc)" V=s
+          kernel_config=$(find build_dir -path '*/linux-x86_64/linux-6.12.*/.config' -print -quit)
+          test -n "$kernel_config"
+          for opt in DEBUG_INFO_BTF CGROUP_BPF BPF_EVENTS KPROBES KPROBE_EVENTS; do
+            grep -Fx "CONFIG_$opt=y" "$kernel_config"
+          done
+          cd bin/targets/x86/64
+          ls *combined*.img* *rootfs.tar.gz
+          cp "$GITHUB_WORKSPACE/openwrt/$kernel_config" kernel.config
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ImmortalWrt-25.12-x86-64
+          path: |
+            openwrt/bin/targets/x86/64/*
+            !openwrt/bin/targets/x86/64/packages/**
+            openwrt/.config
+          include-hidden-files: true
+          if-no-files-found: warn
